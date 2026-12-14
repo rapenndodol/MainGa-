@@ -9,3 +9,6 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::command('prices:check')->everySixHours();
+
+// Siapkan rotasi katalog lebih awal agar pengguna tidak menunggu pool dibangun.
+Schedule::command('catalog:rotate')->dailyAt('02:30');

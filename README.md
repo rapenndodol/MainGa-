@@ -11,7 +11,7 @@ MainGa? adalah aplikasi mobile Android untuk mengelola koleksi dan backlog video
 ## Fitur Utama
 
 - **Autentikasi Pengguna**: Registrasi, login, dan logout dengan token terenkripsi Laravel Sanctum.
-- **Jelajah & Filter Game**: Pencarian katalog game RAWG dengan filter genre, platform, serta rating minimum.
+- **Jelajah & Filter Game**: Pencarian katalog game RAWG dengan filter genre, platform, serta rating minimum. Katalog utama dirotasi otomatis setiap 4 hari dengan genre sorotan bergantian.
 - **Detail Game**: Tampilan informasi komprehensif mencakup sinopsis, platform rilis, pengembang, rating, dan tangkapan layar.
 - **Library Koleksi & Backlog**: Manajemen status bermain (*Wishlist*, *Sedang Dimainkan*, *Tamat*, *Backlog*, *Dropped*), rating pribadi, durasi main, dan catatan.
 - **Wishlist & Target Harga**: Pemantauan game incaran dengan penetapan batas harga target (USD / estimasi IDR).
@@ -110,7 +110,8 @@ flutter run
 
 ### 3. Pengecekan Harga & Penjadwal (Scheduler)
 - **Pengecekan Harga**: `php artisan prices:check` (seluruh wishlist aktif) atau `php artisan prices:check --game={id}` (manual 1 game).
-- **Menjalankan Scheduler**: `php artisan schedule:work` (eksekusi pengecekan harga berkala setiap 6 jam).
+- **Rotasi Katalog**: `php artisan catalog:rotate` (menyiapkan rotasi katalog periode berjalan) atau `php artisan catalog:rotate --force` (bangun ulang paksa).
+- **Menjalankan Scheduler**: `php artisan schedule:work` (pengecekan harga setiap 6 jam dan rotasi katalog harian pukul 02:30).
 - **Data Demo & Simulasi**:
   - Seeder riwayat harga untuk grafik: `php artisan db:seed --class=PriceHistoryDemoSeeder`
   - Simulasi penurunan harga instan untuk menguji notifikasi: `php artisan prices:simulate {game_id} {harga_usd}`
@@ -172,6 +173,7 @@ Untuk respons dengan paginasi, data dilengkapi objek `meta` atau `links`. Bila t
 5. **Otomatisasi Tanggal Tamat**: Backend secara otomatis mengisi field `tanggal_tamat` dengan tanggal hari ini saat status entri diubah menjadi 'Tamat', dan mengosongkannya kembali jika status dialihkan ke status lain.
 6. **Pembobotan Genre Rekomendasi**: Skor rekomendasi game dihitung dari agregasi genre di library pengguna dengan bobot tambahan jika game berstatus 'Tamat' atau 'Sedang Dimainkan' (+1) serta memiliki rating pribadi >= 8 (+1).
 7. **Mekanisme Fallback API**: Apabila RAWG atau CheapShark mengalami kegagalan koneksi atau timeout, backend memanfaatkan data lokal yang tersimpan di database agar aplikasi tetap dapat digunakan tanpa galat fatal.
+8. **Rotasi Katalog 4 Hari**: Katalog pada layar Jelajah (tanpa pencarian/filter) dilayani dari cache database dan diacak secara deterministik memakai seed periode 4 hari, sehingga urutan stabil selama periode berjalan (pagination konsisten) tetapi berganti pada periode berikutnya. Tiap periode memilih 2 genre sorotan dan menyegarkan pool dari RAWG hanya sekali (±8 request per 4 hari) agar kuota tetap hemat. Metadata rotasi (`bucket`, `highlight_genres`, `rotate_at`) tersedia pada `data.rotation`.
 
 ---
 
@@ -181,7 +183,7 @@ Pengujian dijalankan secara otomatis mencakup unit test, feature test HTTP, vali
 
 | Modul | Perintah Pengujian | Hasil Pengujian Terkini |
 |---|---|---|
-| **Backend (Laravel)** | `php artisan test` | 91 passed, 514 assertions (0 failed) |
+| **Backend (Laravel)** | `php artisan test` | 96 passed, 688 assertions (0 failed) |
 | **Mobile (Flutter)** | `flutter test` | 48 passed (0 failed) |
 
 ---

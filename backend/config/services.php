@@ -51,4 +51,8 @@ return [
         'usd_to_idr_rate' => (float) env('USD_TO_IDR_RATE', 16000),
     ],
 
+    'catalog' => [
+        'rotation_days' => (int) env('CATALOG_ROTATION_DAYS', 4),
+    ],
+
 ];

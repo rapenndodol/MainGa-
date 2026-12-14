@@ -11,6 +11,8 @@ use App\Models\LibraryEntry;
 use App\Models\Platform;
 use App\Models\PriceHistory;
 use App\Models\WishlistAlert;
+use App\Services\CatalogRotationService;
+use App\Services\GameSyncService;
 use App\Services\PriceService;
 use App\Services\RawgService;
 use Carbon\Carbon;
@@ -24,11 +26,19 @@ class GameController extends Controller
 {
     protected RawgService $rawgService;
     protected PriceService $priceService;
+    protected CatalogRotationService $catalogRotationService;
+    protected GameSyncService $gameSyncService;
 
-    public function __construct(RawgService $rawgService, PriceService $priceService)
-    {
+    public function __construct(
+        RawgService $rawgService,
+        PriceService $priceService,
+        CatalogRotationService $catalogRotationService,
+        GameSyncService $gameSyncService
+    ) {
         $this->rawgService = $rawgService;
         $this->priceService = $priceService;
+        $this->catalogRotationService = $catalogRotationService;
+        $this->gameSyncService = $gameSyncService;
     }
 
     /**
@@ -73,6 +83,23 @@ class GameController extends Controller
         $rating   = (float) $request->input('rating', 0);
         $page     = max(1, (int) $request->input('page', 1));
         $perPage  = max(1, min(40, (int) $request->input('per_page', 20)));
+
+        // Mode katalog: tanpa pencarian maupun filter apa pun.
+        // Katalog dilayani dari cache database dengan rotasi deterministik per periode.
+        $isCatalogMode = $search === '' && empty($genre) && empty($platform) && $rating <= 0;
+
+        if ($isCatalogMode) {
+            $rotation = $this->catalogRotationService->resolve();
+            $rotationIds = $rotation['ids'] ?? [];
+
+            if (!empty($rotationIds)) {
+                $catalogResponse = $this->buildCatalogResponse($rotationIds, $rotation, $page, $perPage);
+
+                if ($catalogResponse !== null) {
+                    return $catalogResponse;
+                }
+            }
+        }
 
         // Kunci cache respons pencarian (Layer A - Cache Laravel dalam waktu singkat)
         $cacheKey = 'games_search_' . md5(json_encode([
@@ -204,21 +231,7 @@ class GameController extends Controller
                     $game->loadMissing(['genres', 'platforms']);
                 }
 
-                $genreNames = $game->genres->pluck('nama')->toArray();
-                $platformNames = $game->platforms->pluck('nama')->toArray();
-
-                $gamesList[] = [
-                    'id'            => $game->id,
-                    'rawg_id'       => $game->rawg_id,
-                    'judul'         => $game->judul,
-                    'cover_url'     => $game->cover_url,
-                    'rating'        => (float) $game->rating,
-                    'genre'         => implode(', ', $genreNames),
-                    'genres'        => $genreNames,
-                    'platform'      => implode(', ', $platformNames),
-                    'platforms'     => $platformNames,
-                    'tanggal_rilis' => $game->tanggal_rilis ? Carbon::parse($game->tanggal_rilis)->format('Y-m-d') : null,
-                ];
+                $gamesList[] = $this->formatGameForCatalog($game);
             }
 
             $totalCount = $rawgResponse['count'] ?? count($gamesList);
@@ -276,21 +289,7 @@ class GameController extends Controller
         if ($localPaginated->total() > 0) {
             $gamesList = [];
             foreach ($localPaginated->items() as $game) {
-                $genreNames = $game->genres->pluck('nama')->toArray();
-                $platformNames = $game->platforms->pluck('nama')->toArray();
-
-                $gamesList[] = [
-                    'id'            => $game->id,
-                    'rawg_id'       => $game->rawg_id,
-                    'judul'         => $game->judul,
-                    'cover_url'     => $game->cover_url,
-                    'rating'        => (float) $game->rating,
-                    'genre'         => implode(', ', $genreNames),
-                    'genres'        => $genreNames,
-                    'platform'      => implode(', ', $platformNames),
-                    'platforms'     => $platformNames,
-                    'tanggal_rilis' => $game->tanggal_rilis ? Carbon::parse($game->tanggal_rilis)->format('Y-m-d') : null,
-                ];
+                $gamesList[] = $this->formatGameForCatalog($game);
             }
 
             return response()->json([
@@ -736,72 +735,94 @@ class GameController extends Controller
     }
 
     /**
-     * Helper sinkronisasi/cache data game dari RAWG API ke tabel games & pivot
-     * Menghormati aturan cache 7 hari
+     * Sinkronisasi data game dari RAWG API ke tabel games & pivot.
+     * Delegasi ke GameSyncService agar logika cache 7 hari dipakai bersama.
      */
     public function syncRawgGame(array $item): Game
     {
-        $rawgId = (int) $item['id'];
-        $itemRating = isset($item['rating']) ? (float) $item['rating'] : 0.0;
-        $judul = $item['name'] ?? 'Untitled Game';
-        $coverUrl = $item['background_image'] ?? null;
-        $tanggalRilis = !empty($item['released']) ? $item['released'] : null;
+        return $this->gameSyncService->sync($item);
+    }
 
-        $game = Game::where('rawg_id', $rawgId)->first();
-        $shouldRefresh = false;
+    /**
+     * Bangun respons katalog dari daftar ID rotasi.
+     * Mengembalikan null bila tidak ada game yang bisa disajikan (agar pemanggil
+     * dapat jatuh ke alur biasa).
+     */
+    protected function buildCatalogResponse(
+        array $rotationIds,
+        array $rotation,
+        int $page,
+        int $perPage
+    ): ?JsonResponse {
+        $total = count($rotationIds);
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        $page = max(1, min($page, $lastPage));
 
-        if (! $game) {
-            $game = new Game();
-            $game->rawg_id = $rawgId;
-            $shouldRefresh = true;
-        } elseif (! $game->cached_at || Carbon::parse($game->cached_at)->addDays(7)->isPast()) {
-            $shouldRefresh = true;
+        $slice = array_slice($rotationIds, ($page - 1) * $perPage, $perPage);
+
+        if (empty($slice)) {
+            return null;
         }
 
-        if ($shouldRefresh) {
-            $game->judul         = $judul;
-            $game->cover_url     = $coverUrl;
-            $game->rating        = $itemRating;
-            $game->tanggal_rilis = $tanggalRilis;
-            $game->cached_at     = now();
-            if (!empty($item['description_raw'])) {
-                $game->deskripsi = $item['description_raw'];
-            } elseif (!empty($item['description'])) {
-                $game->deskripsi = strip_tags($item['description']);
-            }
-            $game->save();
+        $games = Game::with(['genres', 'platforms'])
+            ->whereIn('id', $slice)
+            ->get()
+            ->keyBy('id');
 
-            // Simpan relasi genre
-            if (!empty($item['genres'])) {
-                $genreIds = [];
-                foreach ($item['genres'] as $g) {
-                    $gModel = Genre::firstOrCreate(
-                        ['rawg_id' => $g['id']],
-                        ['nama' => $g['name']]
-                    );
-                    $genreIds[] = $gModel->id;
-                }
-                $game->genres()->sync($genreIds);
-            }
-
-            // Simpan relasi platform
-            if (!empty($item['platforms'])) {
-                $platformIds = [];
-                foreach ($item['platforms'] as $p) {
-                    $plat = $p['platform'] ?? $p;
-                    if (!empty($plat['id'])) {
-                        $pModel = Platform::firstOrCreate(
-                            ['rawg_id' => $plat['id']],
-                            ['nama' => $plat['name']]
-                        );
-                        $platformIds[] = $pModel->id;
-                    }
-                }
-                $game->platforms()->sync($platformIds);
+        $gamesList = [];
+        foreach ($slice as $id) {
+            $game = $games->get($id);
+            if ($game) {
+                $gamesList[] = $this->formatGameForCatalog($game);
             }
         }
 
-        $game->loadMissing(['genres', 'platforms']);
-        return $game;
+        if (empty($gamesList)) {
+            return null;
+        }
+
+        $rotationDays = $rotation['rotation_days'] ?? $this->catalogRotationService->rotationDays();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Katalog game berhasil diambil (rotasi ' . $rotationDays . ' hari)',
+            'data'    => [
+                'games'      => $gamesList,
+                'pagination' => [
+                    'current_page' => $page,
+                    'last_page'    => $lastPage,
+                    'per_page'     => $perPage,
+                    'total'        => $total,
+                ],
+                'rotation'   => [
+                    'bucket'           => $rotation['bucket'] ?? null,
+                    'rotation_days'    => $rotationDays,
+                    'highlight_genres' => $rotation['genres'] ?? [],
+                    'rotate_at'        => $rotation['rotate_at'] ?? null,
+                ],
+            ],
+        ], 200);
+    }
+
+    /**
+     * Format satu game untuk daftar katalog (bentuk sama dengan hasil pencarian).
+     */
+    protected function formatGameForCatalog(Game $game): array
+    {
+        $genreNames = $game->genres->pluck('nama')->toArray();
+        $platformNames = $game->platforms->pluck('nama')->toArray();
+
+        return [
+            'id'            => $game->id,
+            'rawg_id'       => $game->rawg_id,
+            'judul'         => $game->judul,
+            'cover_url'     => $game->cover_url,
+            'rating'        => (float) $game->rating,
+            'genre'         => implode(', ', $genreNames),
+            'genres'        => $genreNames,
+            'platform'      => implode(', ', $platformNames),
+            'platforms'     => $platformNames,
+            'tanggal_rilis' => $game->tanggal_rilis ? Carbon::parse($game->tanggal_rilis)->format('Y-m-d') : null,
+        ];
     }
 }
